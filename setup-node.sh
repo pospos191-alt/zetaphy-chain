@@ -68,7 +68,11 @@ KEYS_DIR="/home/${NODE_USER}/.zetaphy-genesis-keys" # genesis keys, kept out of 
 BIN="/usr/local/bin/zetaphyd"
 LOG="/var/log/zetaphy-setup.log"
 
-# Test hooks (leave unset on Oracle): ZETAPHYD_BIN=<prebuilt evmd>, NO_SYSTEMD=1
+# ZETAPHYD_BIN=<prebuilt zetaphyd>: only a binary of the signed release built from THIS setup-node.sh (stage 4): it must
+# sit next to that release's SHA256SUMS and RELEASE.json (join-validator.sh puts them there after verify-release.sh
+# checked the Sigstore signature), be listed in SHA256SUMS with its SHA-256, and RELEASE.json must name this script's
+# SHA-256. Anything else is refused; ZETAPHY_UNVERIFIED_BIN=1 installs it on purpose (tests), logged at user.crit.
+# Test hook (leave unset on Oracle): NO_SYSTEMD=1
 ZETAPHYD_BIN="${ZETAPHYD_BIN:-}"
 [ -n "$ZETAPHYD_BIN" ] && ZETAPHYD_BIN=$(readlink -f "$ZETAPHYD_BIN")   # the script later runs from the node user's home
 NO_SYSTEMD="${NO_SYSTEMD:-}"
@@ -309,6 +313,8 @@ fi
 # user's home (e.g. ~/setup.sh in Cloud Shell) the node binary cannot create
 # its working files there ("mkdir data: permission denied").
 SELF=$(readlink -f "$0")
+# <upstream version>-zetaphy.<first 12 hex of this script's SHA-256>: the release tag zetaphyd-<same 12 hex>.
+zetaphy_version() { echo "${COSMOS_EVM_TAG#v}-zetaphy.$(sha256sum "$SELF" | cut -c1-12)"; }
 node_home_dir() { cd "/home/$NODE_USER" 2>/dev/null || cd /tmp; }
 
 # bash setup-node.sh --become-validator <ZETAPHY>: on a synced node that
@@ -382,6 +388,27 @@ step "4/8 build zetaphyd"
 new_bin=""   # installed below, after libwasmvm and the pre-flight
 if [ -n "$ZETAPHYD_BIN" ]; then
   new_bin=$ZETAPHYD_BIN
+  rdir=$(dirname "$ZETAPHYD_BIN"); got=$(sha256sum "$new_bin" | cut -d' ' -f1); me=$(sha256sum "$SELF" | cut -d' ' -f1)
+  why=""
+  if [ ! -f "$rdir/SHA256SUMS" ] || [ ! -f "$rdir/RELEASE.json" ]; then why="no SHA256SUMS and RELEASE.json of a release next to it"
+  elif ! awk -v h="$got" -v f="$(basename "$new_bin")" '$1 == h && ($2 == f || $2 == "*" f) { ok = 1 } END { exit !ok }' "$rdir/SHA256SUMS"; then
+    why="its SHA-256 $got is not the one its release's SHA256SUMS lists"
+  elif ! awk '{ print $1 }' <(cd "$rdir" && sha256sum RELEASE.json) | grep -qxF "$(awk '$2 == "RELEASE.json" || $2 == "*RELEASE.json" { print $1 }' "$rdir/SHA256SUMS")"; then
+    why="RELEASE.json is not the one SHA256SUMS lists"
+  elif [ "$(jq -r '.setup_node_sha256 // empty' "$rdir/RELEASE.json")" != "$me" ]; then
+    why="its release was built from another setup-node.sh (this one is $me)"
+  fi
+  if [ -z "$why" ]; then
+    echo "zetaphyd: release $(jq -r '.tag // "?"' "$rdir/RELEASE.json"), built from this setup-node.sh (SHA-256 ${got:0:16}…)"
+  elif [ "${ZETAPHY_UNVERIFIED_BIN:-}" = 1 ]; then
+    msg="ZETAPHY_UNVERIFIED_BIN=1: installing a zetaphyd that is not a release of this setup-node.sh ($why; sha256 ${got:0:16}, by $(id -un))"
+    logger -t zetaphy-setup -p user.crit "$msg" 2>/dev/null || true
+    echo "WARNING: $msg"
+  else
+    echo "refused: ZETAPHYD_BIN=$ZETAPHYD_BIN: $why"
+    echo "(install a signed release with join-validator.sh, build from source without ZETAPHYD_BIN, or on purpose: ZETAPHY_UNVERIFIED_BIN=1)"
+    exit 1
+  fi
 elif [ ! -x "$BIN" ] || [ -n "${FORCE_BUILD:-}" ]; then
   # Any Go >= 1.21 can fetch the exact toolchain the source asks for (GOTOOLCHAIN),
   # verified against Go's checksum database. Ubuntu 24.04's golang-go is 1.22.
@@ -401,7 +428,10 @@ elif [ ! -x "$BIN" ] || [ -n "${FORCE_BUILD:-}" ]; then
   install -m 644 "$SELF" /tmp/zetaphy-setup-node.sh
   as_node "cd '$src' && $goenv bash /tmp/zetaphy-setup-node.sh --patch-source '$src'"
   as_node "rm -f '/home/${NODE_USER}/go/bin/evmd'"   # a failed build must not leave an older evmd to install
-  as_node "cd '$src' && $goenv make install"
+  # The version names the release this build matches (zetaphyd-<first 12 hex of this script's SHA-256>, the tag of
+  # .github/workflows/release-zetaphyd.yml, which passes the same flag), so a node's public node_info says which
+  # published source it runs: docs/VERIFY-RUNNING-NODE.md.
+  as_node "cd '$src' && $goenv make install LDFLAGS='-X github.com/cosmos/cosmos-sdk/version.Version=$(zetaphy_version)'"
   new_bin="/home/${NODE_USER}/go/bin/evmd"
   [ "$(as_node "cd '$src/evmd' && $goenv go list -m -f '{{.Version}}' github.com/CosmWasm/wasmvm/v3")" = "$WASMVM_VERSION" ] || { echo "wasmvm is not $WASMVM_VERSION"; exit 1; }
   wasmvm_so="$(as_node "cd '$src/evmd' && $goenv go list -m -f '{{.Dir}}' github.com/CosmWasm/wasmvm/v3")/internal/api/libwasmvm.$(uname -m).so"
